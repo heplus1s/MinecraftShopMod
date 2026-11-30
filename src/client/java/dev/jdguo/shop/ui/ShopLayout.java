@@ -32,6 +32,11 @@ public final class ShopLayout {
         return 8 + Math.max(1, tabRows) * 22 + 6;
     }
 
+    public static final int CARD_HEIGHT=92;
+    public static int catalogTop(int tabRows) { return frameY(tabRows+1)+20; }
+    public static int catalogHeight(int screenHeight,int tabRows) { return Math.max(1,screenHeight-catalogTop(tabRows)-36); }
+    public static int categoryRows(int screenHeight) { return Math.max(1,Math.min(2,(screenHeight-178)/22)); }
+
     public static int frameH(int screenHeight, int tabRows) {
         return Math.max(72, screenHeight - frameY(tabRows) - 36);
     }

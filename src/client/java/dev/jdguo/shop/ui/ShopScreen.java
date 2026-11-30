@@ -3,6 +3,8 @@ package dev.jdguo.shop.ui;
 import com.google.gson.JsonObject;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.screen.ConfirmScreen;
+import net.minecraft.client.gui.tooltip.Tooltip;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.item.ArmorItem;
@@ -31,7 +33,7 @@ import java.util.Map;
  * The catalog scrolls inside a frame.
  */
 public final class ShopScreen extends Screen {
-    private static final int CELL = 72;
+    private static final int CELL = ShopLayout.CARD_HEIGHT;
 
     private final JsonObject data;
     private final Map<String, String> quantities = new HashMap<>();
@@ -46,6 +48,8 @@ public final class ShopScreen extends Screen {
     private int frameW;
     private int frameH;
     private String notice = "";
+    private String search = "";
+    private TextFieldWidget searchField;
 
     public ShopScreen(JsonObject data) {
         super(Text.literal("商店"));
@@ -54,12 +58,14 @@ public final class ShopScreen extends Screen {
     }
 
     static ShopScreen restore(JsonObject data, ShopViewState state) {
-        return new ShopScreen(data, state.currencyId(), state.currencyOpen(), state.category(), state.scroll(), state.quantities());
+        var screen=new ShopScreen(data, state.currencyId(), state.currencyOpen(), state.category(), state.scroll(), state.quantities());
+        screen.search=state.search();
+        return screen;
     }
 
     ShopViewState viewState() {
         captureQuantities();
-        return new ShopViewState(currencyId, currencyOpen, category, scroll, quantities);
+        return new ShopViewState(currencyId, currencyOpen, category, scroll, quantities,search);
     }
 
     void show(JsonObject next) {
@@ -98,7 +104,7 @@ public final class ShopScreen extends Screen {
             category = tabs.isEmpty() ? "" : tabs.get(0);
         }
         int perRow = Math.max(1, ShopLayout.frameW(this.width) / 88);
-        int maxRows = Math.max(1, Math.min(2, (this.height - 144) / 22));
+        int maxRows = ShopLayout.categoryRows(height);
         int perPage = perRow * maxRows;
         int categoryPage = Math.max(0, tabs.indexOf(category)) / perPage;
         int categoryPages = Math.max(1, (tabs.size() + perPage - 1) / perPage);
@@ -106,9 +112,14 @@ public final class ShopScreen extends Screen {
         List<String> pageTabs = tabs.subList(Math.min(firstTab, tabs.size()), Math.min(firstTab + perPage, tabs.size()));
         int tabRows = Math.max(1, (pageTabs.size() + perRow - 1) / perRow);
         frameX = ShopLayout.frameX(this.width);
-        frameY = ShopLayout.frameY(tabRows + 1);
+        frameY = ShopLayout.catalogTop(tabRows);
         frameW = ShopLayout.frameW(this.width);
-        frameH = ShopLayout.frameH(this.height, tabRows + 1);
+        frameH = ShopLayout.catalogHeight(height,tabRows);
+        searchField = new TextFieldWidget(textRenderer,frameX,frameY-22,frameW-50,18,Text.literal("商品搜索"));
+        searchField.setMaxLength(64);
+        searchField.setText(search);
+        addDrawableChild(searchField);
+        addDrawableChild(ButtonWidget.builder(Text.literal("搜索"),b->applySearch()).dimensions(frameX+frameW-46,frameY-22,46,18).build());
         addDrawableChild(ButtonWidget.builder(Text.literal("‹"), b -> chooseTab(tabs.get(Math.max(0, categoryPage - 1) * perPage)))
                 .dimensions(frameX, 8, 22, 18).build()).active = categoryPage > 0;
         addDrawableChild(ButtonWidget.builder(Text.literal("分类 " + (categoryPage + 1) + "/" + categoryPages), b -> {})
@@ -138,7 +149,7 @@ public final class ShopScreen extends Screen {
             int row = index / columns;
             int cellX = frameX + 4 + col * cellW;
             int cellY = frameY + 4 + row * CELL - scroll;
-            if (cellY < frameY || cellY + 68 > frameY + frameH || cellX + 122 > frameX + frameW - 4) {
+            if (cellY < frameY || cellY + 88 > frameY + frameH || cellX + 122 > frameX + frameW - 4) {
                 continue;
             }
             ShopQuotes.Item item = items.get(index);
@@ -154,6 +165,16 @@ public final class ShopScreen extends Screen {
                         .tooltip(net.minecraft.client.gui.tooltip.Tooltip.of(Text.literal("该商品系统买卖已关闭，仍可在玩家市场挂牌")))
                         .dimensions(cellX + 46, cellY + 48, 76, 18).build()).active = false;
                 continue;
+            }
+            for(int i=0;i<4;i++){
+                int n=i;
+                String label=switch(i){case 0->"1";case 1->"16";case 2->"64";default->"全部";};
+                var button=addDrawableChild(ButtonWidget.builder(Text.literal(label),b->{
+                    int count=switch(n){case 0->1;case 1->16;case 2->64;default->available(itemId);};
+                    if(count>0) field.setText(Integer.toString(count));
+                }).tooltip(Tooltip.of(Text.literal(n==3?"填入店内当前可见库存，不会立即交易；卖出时仍需核对背包":"仅设置数量，不提交交易")))
+                    .dimensions(cellX+i*30,cellY+69,29,17).build());
+                if(i==3) button.active=available(itemId)>0;
             }
             addDrawableChild(ButtonWidget.builder(Text.literal("买入"), button -> trade(true, itemId, field))
                     .dimensions(cellX + 46, cellY + 48, 36, 18).build());
@@ -188,7 +209,42 @@ public final class ShopScreen extends Screen {
             notice = "服务器需要升级商店模组，才能使用所选币种。";
             return;
         }
-        ShopUiClient.sendTrade(buy, itemId, count, explicitCurrency ? currencyId : null);
+        String currency = explicitCurrency ? currencyId : null;
+        Runnable send=()->{
+            notice="已提交 "+count+" 件，正在等待服务器回执。";
+            ShopUiClient.sendTrade(buy,itemId,count,currency);
+        };
+        if(count>=64 || !buy && currencyId.startsWith("personal:")){
+            captureQuantities();
+            client.setScreen(new ConfirmScreen(yes->{
+                client.setScreen(this);
+                if(yes) send.run();
+            },Text.literal(buy?"核对大额买入":"核对出售数量"),
+                Text.literal((buy?"买入 ":"出售 ")+count+" 件 "+itemId+"。实际价格由服务器结算，尚未提交。")));
+        }else send.run();
+    }
+
+    private int available(String id) {
+        try {
+            var count=ShopQuotes.stock(data,id);
+            var limit=ShopQuotes.text(data,"maxCount");
+            return count==null || limit==null ? 0 : Math.max(0,Math.min(Integer.parseInt(count.split(" ",2)[0]),Integer.parseInt(limit)));
+        }catch(NumberFormatException ex){return 0;}
+    }
+
+    private void applySearch(){
+        captureQuantities();
+        search=searchField.getText().strip();
+        scroll=0;
+        clearAndInit();
+        setFocused(searchField);
+    }
+
+    @Override public boolean keyPressed(int key,int scan,int modifiers){
+        if(searchField!=null && searchField.isFocused() && (key==257 || key==335)){
+            applySearch(); return true;
+        }
+        return super.keyPressed(key,scan,modifiers);
     }
 
     @Override
@@ -230,10 +286,10 @@ public final class ShopScreen extends Screen {
 
     private List<ShopQuotes.Item> visibleItems() {
         List<ShopQuotes.Item> tagged = tagged(ShopQuotes.items(data));
-        if (category == null || category.isBlank()) {
-            return tagged;
-        }
-        return ShopQuotes.inCategory(tagged, category);
+        var filtered=category==null || category.isBlank()?tagged:ShopQuotes.inCategory(tagged,category);
+        if(search.isBlank()) return filtered;
+        String term=search.toLowerCase(java.util.Locale.ROOT);
+        return tagged.stream().filter(i->(i.name()+" "+i.id()).toLowerCase(java.util.Locale.ROOT).contains(term)).toList();
     }
 
     private List<ShopQuotes.Item> tagged(List<ShopQuotes.Item> items) {
@@ -298,7 +354,7 @@ public final class ShopScreen extends Screen {
         if (ShopQuotes.items(data).isEmpty()) {
             context.drawText(textRenderer, "柜台还没有商品。", frameX + 8, frameY + 8, 0xFFAAAAAA, false);
         } else if (items.isEmpty()) {
-            context.drawText(textRenderer, "这一类还没有商品。", frameX + 8, frameY + 8, 0xFFAAAAAA, false);
+            context.drawText(textRenderer, search.isBlank()?"这一类还没有商品。":"未找到匹配名称或 ID 的商品。", frameX + 8, frameY + 8, 0xFFAAAAAA, false);
         }
         for (int index = 0; index < items.size(); index++) {
             int col = index % columns;
@@ -309,26 +365,18 @@ public final class ShopScreen extends Screen {
                 continue;
             }
             ShopQuotes.Item item = items.get(index);
+            context.fill(cellX-2,cellY,cellX+cellW-3,cellY+88,0xff17212b);
+            context.fill(cellX-2,cellY,cellX+cellW-3,cellY+1,0xff40566a);
             context.drawItem(icon(item.id()), cellX, cellY + 2);
             context.drawText(textRenderer, textRenderer.trimToWidth(item.name(), cellW - 24), cellX + 20, cellY + 6, 0xFFE8E8E8, false);
             String price = ShopQuotes.due(data, item, currencyId);
             int color = ShopQuotes.UNAVAILABLE.equals(price) ? 0xFFAAAAAA : 0xFFE8D090;
             String stock = ShopQuotes.stock(data, item.id());
             context.drawText(textRenderer, textRenderer.trimToWidth("参考单价：" + price, cellW - 4), cellX, cellY + 20, color, false);
-            context.drawText(textRenderer, textRenderer.trimToWidth(stock == null ? "静态估算：" + ShopQuotes.total(price, quantityOf(item.id()))
+            context.drawText(textRenderer, textRenderer.trimToWidth(stock == null ? "未同步实际库存"
                     : ShopQuotes.outOfStock(data, item.id()) ? "缺货 · 暂停出售" : "库存：" + stock, cellW - 4), cellX, cellY + 32, color, false);
         }
         context.disableScissor();
-    }
-
-    private String quantityOf(String itemId) {
-        for (QuantityBox box : quantityFields) {
-            if (itemId.equals(box.itemId())) {
-                String text = box.field().getText();
-                return text == null || text.isBlank() ? "1" : text.trim();
-            }
-        }
-        return quantities.getOrDefault(itemId, "1");
     }
 
     private static ItemStack icon(String id) {
